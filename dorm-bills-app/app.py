@@ -99,10 +99,12 @@ div.stButton > button:hover {
 conn = st.connection("gsheets", type=GSheetsConnection)
 
 
-def _safe_read(worksheet, columns):
-    """Read a worksheet as a DataFrame with the given columns, always fresh (no cache)."""
+def _safe_read(worksheet, columns, ttl=30):
+    """Read a worksheet as a DataFrame with the given columns. Cached for `ttl`
+    seconds by the connection itself so repeated calls within that window
+    don't hit the Google Sheets API again (avoids quota errors)."""
     try:
-        df = conn.read(worksheet=worksheet, ttl=0)
+        df = conn.read(worksheet=worksheet, ttl=ttl)
         df = df.dropna(how="all")
         for c in columns:
             if c not in df.columns:
@@ -127,29 +129,20 @@ def _safe_write(worksheet, df):
         return False
 
 
-def load_list(worksheet, col_name, default):
+def _load_list_from_sheet(worksheet, col_name, default):
     df = _safe_read(worksheet, [col_name])
     values = df[col_name].dropna().tolist()
     if not values:
-        save_list(worksheet, col_name, default)
+        _safe_write(worksheet, pd.DataFrame({col_name: default}))
         return default.copy()
     return values
 
 
-def save_list(worksheet, col_name, values):
-    df = pd.DataFrame({col_name: values})
-    _safe_write(worksheet, df)
-
-
-def load_expenses():
+def _load_expenses_from_sheet():
     return _safe_read(WS_EXPENSES, ["Month", "Category", "Amount", "Note"])
 
 
-def save_expenses(df):
-    _safe_write(WS_EXPENSES, df)
-
-
-def load_away():
+def _load_away_from_sheet():
     df = _safe_read(WS_AWAY, ["Member", "Start", "End", "Reason"])
     if not df.empty:
         df["Start"] = pd.to_datetime(df["Start"], errors="coerce")
@@ -157,12 +150,70 @@ def load_away():
     return df
 
 
+# ------------------------------------------------------------------
+# SESSION-STATE CACHE
+#
+# Streamlit re-runs this whole script on every click / keystroke. If we
+# called conn.read() at the top level every time, that's 4 Google Sheets
+# API reads PER INTERACTION — easily blowing past the free 60-reads/minute
+# quota. Instead we read each worksheet from Google Sheets only ONCE per
+# browser session (cached in st.session_state), and every save() below
+# updates that same in-memory copy directly instead of re-reading from
+# Sheets. A manual "🔄 Sync ulang" button in the sidebar lets you pull in
+# changes made by other dorm members from their own session.
+# ------------------------------------------------------------------
+if "members_data" not in st.session_state:
+    st.session_state["members_data"] = _load_list_from_sheet(WS_MEMBERS, "Member", DEFAULT_MEMBERS)
+if "categories_data" not in st.session_state:
+    st.session_state["categories_data"] = _load_list_from_sheet(WS_CATEGORIES, "Category", DEFAULT_CATEGORIES)
+if "expenses_data" not in st.session_state:
+    st.session_state["expenses_data"] = _load_expenses_from_sheet()
+if "away_data" not in st.session_state:
+    st.session_state["away_data"] = _load_away_from_sheet()
+
+
+def load_expenses():
+    return st.session_state["expenses_data"]
+
+
+def save_expenses(df):
+    st.session_state["expenses_data"] = df.reset_index(drop=True)
+    _safe_write(WS_EXPENSES, df)
+
+
+def load_away():
+    return st.session_state["away_data"]
+
+
 def save_away(df):
     out = df.copy()
     if not out.empty:
-        out["Start"] = pd.to_datetime(out["Start"]).dt.strftime("%Y-%m-%d")
-        out["End"] = pd.to_datetime(out["End"]).dt.strftime("%Y-%m-%d")
-    _safe_write(WS_AWAY, out)
+        out["Start"] = pd.to_datetime(out["Start"])
+        out["End"] = pd.to_datetime(out["End"])
+    st.session_state["away_data"] = out.reset_index(drop=True)
+    to_write = out.copy()
+    if not to_write.empty:
+        to_write["Start"] = to_write["Start"].dt.strftime("%Y-%m-%d")
+        to_write["End"] = to_write["End"].dt.strftime("%Y-%m-%d")
+    _safe_write(WS_AWAY, to_write)
+
+
+def load_list(worksheet, col_name, default):
+    key = "members_data" if worksheet == WS_MEMBERS else "categories_data"
+    return st.session_state[key]
+
+
+def save_list(worksheet, col_name, values):
+    key = "members_data" if worksheet == WS_MEMBERS else "categories_data"
+    st.session_state[key] = values
+    _safe_write(worksheet, pd.DataFrame({col_name: values}))
+
+
+def sync_from_sheets():
+    st.session_state["members_data"] = _load_list_from_sheet(WS_MEMBERS, "Member", DEFAULT_MEMBERS)
+    st.session_state["categories_data"] = _load_list_from_sheet(WS_CATEGORIES, "Category", DEFAULT_CATEGORIES)
+    st.session_state["expenses_data"] = _load_expenses_from_sheet()
+    st.session_state["away_data"] = _load_away_from_sheet()
 
 
 def month_options(n_back=12, n_fwd=6):
@@ -246,6 +297,11 @@ with st.sidebar:
 
     st.markdown("---")
     st.caption("💾 Data tersimpan permanen di Google Sheets kamu — aman walau app sleep/reboot.")
+    if st.button("🔄 Sync ulang dari Google Sheets"):
+        sync_from_sheets()
+        st.success("Ditarik data terbaru dari Google Sheets!")
+        st.rerun()
+    st.caption("Klik ini kalau anggota lain habis nambah data dari sesi/HP mereka sendiri.")
 
 
 # ----------------------------------------------------------------------
